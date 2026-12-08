@@ -20,19 +20,14 @@ from __future__ import annotations
 
 # vector value -> stance value -> concrete next experiment
 PLAYBOOKS: dict[str, dict[str, str]] = {
-    "idor": {
-        "untested": "enumerate object ids (numeric ±1, UUIDs leaked in other responses); diff body/length/status across identities",
-        "suspected": "replay the request with a second account's session against the first account's object id — confirm cross-tenant read",
-        "probing": "escalate to a state-changing method (PUT/PATCH/DELETE) on another owner's object; capture before/after to prove impact",
-    },
-    "bola": {
-        "untested": "call the object endpoint with a valid token but another user's object id; compare 200 vs 403",
-        "suspected": "iterate ids across tenants via the API; confirm returned data belongs to a different principal",
-        "probing": "chain to a write/delete method on the foreign object to maximize severity",
-    },
     "access_control": {
-        "untested": "force-browse privileged/admin routes (from JS, sitemap, guessing) with a low-priv session",
-        "suspected": "replay a privileged action with the admin role/cookie stripped — does the server enforce authz or only hide UI?",
+        "untested": "map object-id routes (scan_api_spec object_id_routes, recon_urls with ids); create two accounts and session_set both",
+        "suspected": "vuln_authz with owner/attacker sessions and an owner_marker only the owner sees (their email, an order id)",
+        "probing": "repeat vuln_authz on a state-changing method against your own second account's object; capture before/after",
+    },
+    "function_level_authz": {
+        "untested": "collect privileged routes (JS, spec, admin UI) while logged in as an admin session",
+        "suspected": "vuln_authz with owner_session=admin, attacker_session=low-priv on the privileged route",
         "probing": "perform the privileged action end-to-end as low-priv and verify the side effect persisted",
     },
     "auth": {

@@ -22,10 +22,6 @@ import pytest
 _REQUIRED_DECORATORS = (
     "list_tools",
     "call_tool",
-    "list_resources",
-    "read_resource",
-    "list_prompts",
-    "get_prompt",
 )
 
 _SUPPORTED_MAJOR = 1
@@ -73,15 +69,7 @@ class TestLowLevelServerApi:
         assert callable(stdio_server)
 
     def test_types_used_by_the_server_are_importable(self) -> None:
-        from mcp.types import (  # noqa: F401
-            GetPromptResult,
-            Prompt,
-            PromptArgument,
-            PromptMessage,
-            Resource,
-            TextContent,
-            Tool,
-        )
+        from mcp.types import TextContent, Tool  # noqa: F401
 
 
 class TestSdkVersionPin:
@@ -118,26 +106,12 @@ class TestServerImports:
 
     def test_every_handler_kind_is_registered_with_the_sdk(self) -> None:
         """The decorators must actually take effect, not just be callable."""
-        from mcp.types import (
-            CallToolRequest,
-            GetPromptRequest,
-            ListPromptsRequest,
-            ListResourcesRequest,
-            ListToolsRequest,
-            ReadResourceRequest,
-        )
+        from mcp.types import CallToolRequest, ListToolsRequest
 
         import kambo.server as srv
 
         registered = set(srv.server.request_handlers)
-        for request_type in (
-            ListToolsRequest,
-            CallToolRequest,
-            ListResourcesRequest,
-            ReadResourceRequest,
-            ListPromptsRequest,
-            GetPromptRequest,
-        ):
+        for request_type in (ListToolsRequest, CallToolRequest):
             assert request_type in registered, (
                 f"{request_type.__name__} has no handler registered — the "
                 f"matching @server decorator in server.py did not take effect."

@@ -1,6 +1,6 @@
 ---
 name: kambo-report
-description: Evidence-grade bounty report generation with pricing, readiness assessment, and quality metrics. Produces submission-ready reports with ROI analysis.
+description: Turn Kambo findings into a report a triager accepts — impact written, duplicates checked, raw evidence rendered, submitted only after a preview. Use when reporting or submitting findings.
 triggers:
   - report
   - generate report
@@ -8,88 +8,60 @@ triggers:
   - submit findings
 ---
 
-# Kambo Report — Evidence-Grade Bounty Reports
+# Kambo Report
 
-Generates submission-ready bug bounty reports with:
-- Confidence-filtered findings (skip TENTATIVE)
-- Pricing estimates per finding
-- Session ROI analysis
-- Quality metrics summary
-- Readiness blockers identified
+The report is rendered from recorded exchanges; your job is the part only a
+human can write well — the impact — and the decision to submit.
 
-## Step 1: Quality Gate
+## 1. Pick what is reportable
 
-Before generating any report:
-1. Run `report_metrics` — check overall quality
-2. If quality tier is "weak" (≥70% TENTATIVE): **STOP**
-   - Recommend running `/kambo-refine` first
-   - List findings that need cross-validation
-3. If any tool has HIGH FP WARNING: flag those findings
+`hunt_context()` → findings with `confidence` firm/confirmed and
+`triage: pending`. TENTATIVE findings (including `finding_manual` ones) are
+not exported by default; strengthen them first or report them yourself with
+explicit caveats.
 
-## Step 2: Filter Findings
+## 2. Pre-submit gate (all must be yes — otherwise stop)
 
-Only include findings with:
-- Confidence ≥ FIRM (skip all TENTATIVE)
-- Evidence chain with ≥2 signals
-- At least 1 FP check performed
+1. **Real impact?** Name what an attacker gains (whose data, which action),
+   not the class of bug. "Any user reads any order incl. address and phone"
+   — not "IDOR exists".
+2. **In scope and not excluded by policy?** Re-read the program's
+   out-of-scope bug list (self-XSS, missing headers, rate limits, CORS without
+   data, open redirect alone, etc. are usually N/A).
+3. **Not a duplicate?** `platform_check_duplicate(handle, [endpoint, param, class])`.
+   Only disclosed and your own reports are searchable — say so in your notes.
+4. **Reproducible from the report alone?** Steps reference exchange ids; the
+   export shows each request/response and a curl.
+5. **Gates honoured?** If `evidence.gates` says e.g. "confirm in a browser" or
+   "show the read with the PoC page", do it and say you did.
 
-For CONFIRMED findings:
-- Include full evidence chain
-- Include raw proof (truncated)
-- Mark as "submit now"
+## 3. Write the human parts
 
-For FIRM findings:
-- Include evidence with caveats
-- Recommend additional verification steps
-- Mark as "submit with notes"
-
-## Step 3: Price Each Finding
-
-For each included finding:
-1. Run `bounty_estimate_value` with program payouts
-2. Assess readiness (READY / NEEDS_POC / NEEDS_VERIFY)
-3. Calculate $/hour if timer data available
-
-## Step 4: Generate Report
-
-Use `report_bounty_template` for each finding, enriched with:
-- Confidence level and evidence weight
-- Pricing estimate (expected value range)
-- Readiness status and blockers
-- Historical FP warning if applicable
-
-## Step 5: Session Summary
-
-At the end of the report:
-1. Run `bounty_session_value` for aggregate ROI
-2. Run `bounty_timer_stop` for timing breakdown
-3. Include quality metrics (precision, FP rate, confidence distribution)
-4. Generate per-phase time investment analysis
-
-## Step 6: Persist Learnings
-
-After report generation:
-1. Run pattern analysis on this session's data
-2. Save operational learnings (which tools/vuln types were most productive)
-3. Save calibration signals if user confirms/rejects findings later
-
-## Report Format
-
-```markdown
-# Bug Bounty Report — {Program Name}
-## Session: {date} | Quality: {tier} | ROI: ${dollar_per_hour}/hr
-
-### Finding 1: {title}
-- Severity: {severity} | Confidence: {confidence}
-- Expected Value: ${expected_value} (range: ${min} - ${max})
-- Readiness: {status}
-- Evidence: {signal_count} signals, {fp_checks} FP checks
-- [Full evidence chain...]
-
-### Session Summary
-- Total Findings: {n} (CONFIRMED: {c}, FIRM: {f})
-- Total Expected Value: ${total_ev}
-- Time Invested: {hours}h ({phase_breakdown})
-- ROI: ${dollar_per_hour}/hr
-- Quality Score: {precision}% precision
 ```
+finding_annotate(id,
+  title="<Bug> in <feature> lets <attacker> <impact>",
+  impact="<concrete consequence, who is affected, preconditions>",
+  reproduction_steps=["…", "…"],
+  cvss_vector="CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N")
+```
+
+Severity follows impact, not the class. No "could potentially": prove it or
+leave it out.
+
+## 4. Export
+
+`report_export()` (or `finding_ids=[…]`) → markdown in `output/reports/`,
+credentials masked. Read it once as the triager would.
+
+## 5. Submit (HackerOne)
+
+1. `platform_submit_report(finding_id, weakness_id=…)` → **preview** with a
+   `confirm_token`. Show the operator the report.
+2. Only after the operator approves: call again with `confirm_token`.
+   Never allowlist this tool.
+
+## 6. Close the loop
+
+When the program decides: `finding_triage(id)` (syncs a Kambo-submitted
+report) or `finding_triage(id, outcome="duplicate", payout=…)`. The triage
+record in `hunt_context` is the only honest measure of what works.

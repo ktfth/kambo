@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 import os
 from pathlib import Path
 from unittest.mock import patch
@@ -18,18 +20,14 @@ class TestKamboConfigDefaults:
         cfg = KamboConfig()
         assert cfg.docker_timeout == 300
 
-    def test_default_rate_limits(self) -> None:
-        cfg = KamboConfig()
-        assert cfg.recon_rate_limit == 10
-        assert cfg.exploit_rate_limit == 5
+    def test_default_rate_limit_is_conservative(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            assert KamboConfig().rate_limit_rps == 5.0
 
-    def test_default_context(self) -> None:
-        cfg = KamboConfig()
-        assert cfg.default_context == "pentest"
-
-    def test_default_max_concurrent_tools(self) -> None:
-        cfg = KamboConfig()
-        assert cfg.max_concurrent_tools == 5
+    def test_no_proxy_by_default(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            cfg = KamboConfig()
+            assert cfg.proxy == "" and cfg.container_proxy == ""
 
     def test_output_dir_is_path(self) -> None:
         cfg = KamboConfig()
@@ -52,10 +50,14 @@ class TestKamboConfigEnvOverride:
             cfg = KamboConfig()
             assert cfg.docker_timeout == 600
 
-    def test_env_context_override(self) -> None:
-        with patch.dict(os.environ, {"KAMBO_DEFAULT_CONTEXT": "bug_bounty"}):
-            cfg = KamboConfig()
-            assert cfg.default_context == "bug_bounty"
+    def test_extra_headers_parse_as_a_json_object(self) -> None:
+        with patch.dict(os.environ, {"KAMBO_EXTRA_HEADERS": '{"X-Bugbounty": "h1-me"}'}):
+            assert KamboConfig().extra_header_map() == {"X-Bugbounty": "h1-me"}
+
+    def test_extra_headers_reject_non_objects(self) -> None:
+        with patch.dict(os.environ, {"KAMBO_EXTRA_HEADERS": '["x"]'}):
+            with pytest.raises(ValueError):
+                KamboConfig().extra_header_map()
 
 
 class TestGetConfig:

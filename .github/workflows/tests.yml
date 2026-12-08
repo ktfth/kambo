@@ -164,21 +164,3 @@ jobs:
             gh issue close "$number" --comment "Nightly matrix is green again: $RUN_URL"
             echo "::notice::Closed nightly-failure issue #$number"
           done
-
-  # On pushes to main, promote the report so PRs have a baseline to compare against.
-  promote-baseline:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: matrix
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: pytest-report-ubuntu-latest-py3.13
-          path: .reports/
-      - name: Upload as baseline
-        uses: actions/upload-artifact@v4
-        with:
-          name: baseline-report
-          path: .reports/report.json
-          retention-days: 90

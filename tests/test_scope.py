@@ -2,7 +2,7 @@
 
 import pytest
 
-from kambo.models import Context, EngagementScope, ScopeTarget
+from kambo.models import EngagementScope, ScopeTarget
 from kambo.scope import ScopeManager, ScopeViolationError
 
 
@@ -12,7 +12,6 @@ def scope_manager() -> ScopeManager:
     manager.set_scope(
         EngagementScope(
             engagement_id="TEST-001",
-            context=Context.PENTEST,
             targets=[
                 ScopeTarget(target="*.example.com"),
                 ScopeTarget(target="192.168.1.0/24"),

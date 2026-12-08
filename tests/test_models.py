@@ -6,14 +6,21 @@ import pytest
 
 from kambo.models import (
     Confidence,
-    Context,
     EvidenceChain,
     EvidenceItem,
     Finding,
-    Phase,
     Severity,
-    ToolResult,
 )
+
+def _heavy(chain: EvidenceChain, total: float, signal: str = "s", source: str = "t") -> EvidenceChain:
+    """Add ``total`` weight as several bounded items (each <= 1.0)."""
+    i = 0
+    while total > 1e-9:
+        w = min(1.0, total)
+        chain = chain.add(signal=f"{signal}{i}", source=source, weight=w)
+        total -= w
+        i += 1
+    return chain
 
 
 class TestEvidenceItem:
@@ -58,8 +65,8 @@ class TestEvidenceChain:
     def test_confidence_pct_confirmed_never_reaches_100(self) -> None:
         # Certainty is never absolute — CONFIRMED caps at 99% (not 100)
         chain = EvidenceChain()
-        chain = chain.add("s1", "src", weight=1.5)
-        chain = chain.add("s2", "src", weight=1.5)
+        chain = _heavy(chain, 1.5)
+        chain = _heavy(chain, 1.5)
         pct = chain.confidence_pct
         assert pct >= 85, f"CONFIRMED should be >= 85%, got {pct}%"
         assert pct <= 99, f"CONFIRMED should never reach 100%, got {pct}%"
@@ -79,13 +86,13 @@ class TestEvidenceChain:
 
     def test_summary_structure(self) -> None:
         chain = EvidenceChain()
-        chain = chain.add("injection found", "sqlmap", weight=1.5)
+        chain = _heavy(chain, 1.5)
         chain = chain.add_fp_check("verified not encoded")
         s = chain.summary()
         assert s["confidence"] == "firm"
         assert s["total_weight"] == 1.5
-        assert s["signal_count"] == 1
-        assert "injection found" in s["signals"]
+        assert s["signal_count"] == 2
+        assert s["signals"] == ["s0", "s1"]
         assert "verified not encoded" in s["fp_checks_performed"]
 
     def test_raw_data_truncated_at_2000(self) -> None:
@@ -98,13 +105,13 @@ class TestEvidenceChainGating:
     """Doctrine §3 — gates that CAP the tier, not just add weight."""
 
     def test_default_ceiling_is_confirmed_no_cap(self) -> None:
-        chain = EvidenceChain().add("s", "src", weight=2.0)
+        chain = _heavy(EvidenceChain(), 2.0)
         assert chain.confidence == Confidence.CONFIRMED
         assert not chain.is_capped
         assert chain.ceiling == Confidence.CONFIRMED
 
     def test_cap_to_firm_overrides_high_weight(self) -> None:
-        chain = EvidenceChain().add("s", "src", weight=3.0)
+        chain = _heavy(EvidenceChain(), 3.0)
         assert chain.weight_confidence == Confidence.CONFIRMED
         capped = chain.cap(Confidence.FIRM, "WAF present, curl-only")
         assert capped.confidence == Confidence.FIRM
@@ -112,22 +119,21 @@ class TestEvidenceChainGating:
         assert "WAF present, curl-only" in capped.gates
 
     def test_cap_to_tentative_overrides_high_weight(self) -> None:
-        chain = EvidenceChain().add("s", "src", weight=2.5).cap(
+        chain = _heavy(EvidenceChain(), 2.5).cap(
             Confidence.TENTATIVE, "no OOB hit"
         )
         assert chain.confidence == Confidence.TENTATIVE
         assert chain.is_capped
 
     def test_cap_is_immutable(self) -> None:
-        chain = EvidenceChain().add("s", "src", weight=2.0)
+        chain = _heavy(EvidenceChain(), 2.0)
         capped = chain.cap(Confidence.FIRM, "reason")
         assert chain.ceiling == Confidence.CONFIRMED  # original untouched
         assert capped.ceiling == Confidence.FIRM
 
     def test_ceiling_only_moves_down(self) -> None:
         chain = (
-            EvidenceChain()
-            .add("s", "src", weight=3.0)
+            _heavy(EvidenceChain(), 3.0)
             .cap(Confidence.TENTATIVE, "strict gate")
             .cap(Confidence.FIRM, "weaker gate")  # must not raise the ceiling
         )
@@ -141,12 +147,12 @@ class TestEvidenceChainGating:
         assert chain.confidence == Confidence.TENTATIVE
 
     def test_confidence_pct_clamped_to_firm_band(self) -> None:
-        chain = EvidenceChain().add("s", "src", weight=3.0)  # would be ~92%
+        chain = _heavy(EvidenceChain(), 3.0)  # would be ~92%
         capped = chain.cap(Confidence.FIRM, "gate")
         assert capped.confidence_pct <= 79
 
     def test_confidence_pct_clamped_to_tentative_band(self) -> None:
-        chain = EvidenceChain().add("s", "src", weight=3.0).cap(
+        chain = _heavy(EvidenceChain(), 3.0).cap(
             Confidence.TENTATIVE, "gate"
         )
         assert chain.confidence_pct <= 39
@@ -165,8 +171,7 @@ class TestEvidenceChainGating:
 
     def test_summary_includes_gates_and_flags(self) -> None:
         chain = (
-            EvidenceChain()
-            .add("s", "src", weight=2.5)
+            _heavy(EvidenceChain(), 2.5)
             .cap(Confidence.FIRM, "WAF gate")
             .add_flag("needs-browser-verification")
         )
@@ -177,30 +182,31 @@ class TestEvidenceChainGating:
         assert "needs-browser-verification" in s["flags"]
 
 
-class TestToolResult:
-    def test_frozen(self) -> None:
-        result = ToolResult(
-            tool_name="nmap", command="nmap -sV", target="10.0.0.1", phase=Phase.SCANNING
-        )
+class TestEvidenceWeightBound:
+    def test_weight_above_one_is_refused(self) -> None:
         with pytest.raises(Exception):
-            result.tool_name = "changed"  # type: ignore
+            EvidenceItem(signal="s", source="t", weight=2.0)
 
-    def test_default_values(self) -> None:
-        result = ToolResult(
-            tool_name="test", command="cmd", target="t", phase=Phase.RECON
-        )
-        assert result.exit_code == 0
-        assert result.raw_output == ""
-        assert result.error is None
-        assert result.duration_seconds == 0.0
+    def test_single_signal_cannot_confirm(self) -> None:
+        chain = EvidenceChain().add(signal="s", source="t", weight=1.0)
+        assert chain.confidence == Confidence.FIRM
+
+
+class TestFindingConfidenceIsDerived:
+    def test_confidence_reads_the_chain(self) -> None:
+        chain = EvidenceChain().add(signal="a", source="t", weight=1.0).add(signal="b", source="t", weight=1.0)
+        f = Finding(id="F-1", engagement_key="k", vuln_class="x", title="t", severity=Severity.HIGH,
+                    target="https://a.example.com/", evidence_chain=chain)
+        assert f.confidence == Confidence.CONFIRMED
+
+    def test_confidence_is_not_a_constructor_field(self) -> None:
+        f = Finding(id="F-1", engagement_key="k", vuln_class="x", title="t", severity=Severity.HIGH,
+                    target="https://a.example.com/")
+        assert "confidence" not in f.model_dump()
+        assert f.confidence == Confidence.TENTATIVE
 
 
 class TestEnums:
-    def test_phase_values(self) -> None:
-        assert Phase.RECON.value == "recon"
-        assert Phase.REPORTING.value == "reporting"
-        assert len(Phase) == 6
-
     def test_severity_values(self) -> None:
         assert Severity.CRITICAL.value == "critical"
         assert Severity.INFO.value == "info"
@@ -211,6 +217,3 @@ class TestEnums:
         assert Confidence.TENTATIVE.value == "tentative"
         assert len(Confidence) == 3
 
-    def test_context_values(self) -> None:
-        assert Context.BUG_BOUNTY.value == "bug_bounty"
-        assert len(Context) == 3

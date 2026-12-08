@@ -1,6 +1,6 @@
 ---
 name: kambo-graphql
-description: GraphQL-specific security testing — introspection dumping, query batching abuse, nested query DoS, field-level authorization bypass, mutation abuse, and subscription hijacking. GraphQL's flexibility is its vulnerability — clients can request anything the schema exposes. Use when the target has a GraphQL endpoint (/graphql, /gql, /query), when scan_api_endpoints discovers GraphQL, or when the user says "GraphQL", "introspection", "query batching", "nested queries", "graphql security".
+description: GraphQL-specific security testing — introspection dumping, query batching abuse, nested query DoS, field-level authorization bypass, mutation abuse, and subscription hijacking. GraphQL's flexibility is its vulnerability — clients can request anything the schema exposes. Use when the target has a GraphQL endpoint (/graphql, /gql, /query), when scan_api_spec discovers GraphQL, or when the user says "GraphQL", "introspection", "query batching", "nested queries", "graphql security".
 triggers:
   - graphql
   - graphql security
@@ -21,9 +21,9 @@ the server trusts the client to be reasonable, and you're not going to be reason
 
 ## When to Use
 
-- When `scan_api_endpoints` discovers `/graphql`, `/gql`, `/query`, or `/api/graphql`
+- When `scan_api_spec` discovers `/graphql`, `/gql`, `/query`, or `/api/graphql`
 - When `/kambo-js-hunt` finds GraphQL client libraries or query strings in JS
-- When `recon_tech_stack` identifies Apollo, Hasura, graphql-yoga, or similar
+- When `recon_subdomains` (live-probe tech) identifies Apollo, Hasura, graphql-yoga, or similar
 - When the target is a modern SPA (React/Vue/Angular) — high likelihood of GraphQL
 
 ## Phase 1: GraphQL Discovery & Introspection
@@ -171,7 +171,7 @@ ALSO TEST:
   - Nested access: {me { organization { users { email ssn } } }}
     (access other users via shared organization)
 
-TOOLS: api_test_bola can help, but GraphQL needs specific query format
+TOOLS: vuln_authz with method=POST and the GraphQL query as body
 ```
 
 ### 2.2 — Vertical Access (BFLA)
@@ -235,7 +235,7 @@ TEST: Can I perform unauthorized mutations?
     mutation { updateProfile(input: {name: "test", isAdmin: true}) { isAdmin } }
     (add fields to the input that shouldn't be user-controllable)
 
-TOOLS: api_test_bfla, api_test_bopla for mutation auth testing
+TOOLS: vuln_authz (owner=admin, attacker=user) on each mutation, sent with http_request bodies
 ```
 
 ## Phase 3: Abuse Patterns
@@ -331,7 +331,7 @@ TECHNIQUE: Abuse field multipliers
     → Can cause slowdown or OOM for other users
     → Report as API4:2023 (Unrestricted Resource Consumption)
 
-  USE api_test_resource to measure response degradation.
+  USE http_request and compare elapsed time — stop at proof, never degrade the service.
 ```
 
 ### 3.4 — Subscription Abuse
@@ -419,7 +419,7 @@ RECOMMENDATIONS:
 
 | Flow | Integration |
 |------|-------------|
-| `scan_api_endpoints` → GraphQL found → `/kambo-graphql` | API discovery triggers GraphQL testing |
+| `scan_api_spec` → GraphQL found → `/kambo-graphql` | API discovery triggers GraphQL testing |
 | `/kambo-js-hunt` → GraphQL queries in JS → `/kambo-graphql` | JS analysis reveals schema structure |
 | `/kambo-graphql` → auth bypass → `/kambo-chain` | Chain GraphQL access with other vulns |
 | `/kambo-graphql` → finding → `/kambo-confidence` | Validate before reporting |
@@ -444,3 +444,4 @@ After completing this workflow, persist insights for future sessions:
 4. Feed findings into the calibration pipeline via `/kambo-calibrate`
 
 Learnings are stored at `~/.kambo/learnings.jsonl` and loaded automatically in future sessions.
+

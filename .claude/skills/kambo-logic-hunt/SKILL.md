@@ -95,7 +95,7 @@ QUESTIONS TO ASK:
   - Who controls the transitions? (client-side or server-side?)
 ```
 
-Use `scan_api_endpoints` and `/kambo-js-hunt` data to map the endpoints for each state transition.
+Use `scan_api_spec` and `/kambo-js-hunt` data to map the endpoints for each state transition.
 
 ## Phase 2: Attack Pattern Catalog
 
@@ -131,8 +131,8 @@ TEST: Coupon stacking
   3. Apply two "non-stackable" coupons via parallel requests
   4. Apply coupon, remove item, add different item — is coupon still applied?
 
-TOOLS: scan_parameters to find hidden price/discount params
-       api_test_bopla for mass assignment on price fields
+TOOLS: scan_params to find hidden price/discount params
+       vuln_authz / http_request with the extra field to test mass assignment on price fields
 ```
 
 ### 2.2 — Flow Bypass / Step Skipping
@@ -186,9 +186,7 @@ TEST: Invitation system abuse
   3. Self-invite: can I invite myself to gain elevated access?
   4. Invite manipulation: change the role in the invite request
 
-TOOLS: api_test_bola for object-level auth
-       api_test_bfla for function-level auth
-       vuln_idor for ID-based access control
+TOOLS: vuln_authz (owner/attacker sessions, owner_marker) for object- and function-level auth
 ```
 
 ### 2.4 — Rate Limit & Resource Abuse
@@ -214,8 +212,7 @@ TEST: Abuse of free features
   3. Can I reset the counter by manipulating the request?
   4. Is the limit enforced per-account, per-IP, or per-session?
 
-TOOLS: api_test_resource for rate limiting tests
-       exploit_password_spray for login rate limits
+TOOLS: http_request in a short sequence (rate-limit findings are usually out of scope — check policy)
 ```
 
 ### 2.5 — Time-Based Logic Bugs
@@ -301,8 +298,7 @@ FOR EACH finding, calculate business impact:
     - Requires authentication or anonymous? → multiplier
     - Automated or manual exploitation? → multiplier
 
-  Use bounty_estimate_value with these factors
-  Use report_cvss for formal severity scoring
+  Use finding_annotate(cvss_vector=…) — the score is computed
 ```
 
 ## Phase 4: Synthesis & Reporting
@@ -344,12 +340,10 @@ RECOMMENDATIONS FOR NEXT STEPS:
 
 ```
 FOR EACH logic_finding:
-  → report_finding with category="business_logic"
-  → bounty_estimate_value (logic bugs often pay 2-5x vs technical vulns)
+  → finding_manual(vuln_class="business_logic", exchange_ids=[each step's X… id])
   → /kambo-confidence before submitting (logic bugs need extra validation)
 
 FOR EACH workflow_mapped:
-  → pipeline_ingest as discovered asset (workflow metadata)
   → feed endpoints into vuln testing pipeline
 ```
 
@@ -382,3 +376,4 @@ After completing this workflow, persist insights for future sessions:
 4. Feed findings into the calibration pipeline via `/kambo-calibrate`
 
 Learnings are stored at `~/.kambo/learnings.jsonl` and loaded automatically in future sessions.
+

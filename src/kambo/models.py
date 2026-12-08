@@ -9,15 +9,6 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 
-class Phase(str, Enum):
-    RECON = "recon"
-    SCANNING = "scanning"
-    VULN_ANALYSIS = "vulnerability_analysis"
-    EXPLOITATION = "exploitation"
-    POST_EXPLOITATION = "post_exploitation"
-    REPORTING = "reporting"
-
-
 class Severity(str, Enum):
     CRITICAL = "critical"
     HIGH = "high"
@@ -66,19 +57,19 @@ def chain_rank(chain: "EvidenceChain") -> tuple[int, float]:
     return (_CONFIDENCE_RANK[chain.confidence], chain.total_weight)
 
 
-class Context(str, Enum):
-    PENTEST = "pentest"
-    BUG_BOUNTY = "bug_bounty"
-    CTF = "ctf"
-
-
 class EvidenceItem(BaseModel):
-    """A single piece of evidence supporting a finding."""
+    """A single piece of evidence supporting a finding.
 
-    signal: str  # what was observed (e.g., "sqlmap detected injectable param")
+    Weight is bounded to [0, 1]: no single observation can carry a finding to
+    CONFIRMED on its own. Only tool code builds these — nothing a caller sends
+    over MCP becomes an EvidenceItem.
+    """
+
+    signal: str  # what was observed
     source: str  # tool or technique that produced it
-    raw_data: str = ""  # truncated raw output proving this signal
-    weight: float = 1.0  # how much this contributes to confidence (0.0-1.0)
+    raw_data: str = ""  # excerpt proving this signal
+    weight: float = Field(default=1.0, ge=0.0, le=1.0)
+    exchange_ids: list[str] = Field(default_factory=list)  # recorded HTTP proof
 
     model_config = {"frozen": True}
 
@@ -164,9 +155,22 @@ class EvidenceChain(BaseModel):
             pct = min(pct, 39)
         return pct
 
-    def add(self, signal: str, source: str, raw_data: str = "", weight: float = 1.0) -> EvidenceChain:
+    def add(
+        self,
+        signal: str,
+        source: str,
+        raw_data: str = "",
+        weight: float = 1.0,
+        exchange_ids: list[str] | None = None,
+    ) -> EvidenceChain:
         """Return a new chain with the evidence item appended (immutable)."""
-        new_item = EvidenceItem(signal=signal, source=source, raw_data=raw_data[:2000], weight=weight)
+        new_item = EvidenceItem(
+            signal=signal,
+            source=source,
+            raw_data=raw_data[:2000],
+            weight=weight,
+            exchange_ids=list(exchange_ids or []),
+        )
         return self.model_copy(update={"items": [*self.items, new_item]})
 
     def add_fp_check(self, check: str) -> EvidenceChain:
@@ -216,62 +220,66 @@ class EvidenceChain(BaseModel):
         }
 
 
-class ToolResult(BaseModel):
-    """Immutable result from a tool execution."""
+class TriageOutcome(str, Enum):
+    """What the program actually decided — the only ground truth there is."""
 
-    tool_name: str
-    command: str
-    target: str
-    phase: Phase
-    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
-    duration_seconds: float = 0.0
-    exit_code: int = 0
-    raw_output: str = ""
-    parsed: dict[str, Any] = Field(default_factory=dict)
-    error: str | None = None
-
-    model_config = {"frozen": True}
+    PENDING = "pending"  # not submitted, or no decision yet
+    RESOLVED = "resolved"
+    TRIAGED = "triaged"
+    DUPLICATE = "duplicate"
+    INFORMATIVE = "informative"
+    NOT_APPLICABLE = "not_applicable"
+    SPAM = "spam"
 
 
 class Finding(BaseModel):
-    """A security finding discovered during assessment."""
+    """A finding backed by evidence Kambo recorded itself.
+
+    ``confidence`` is never set by a caller: it is read from ``evidence_chain``
+    every time, so stored confidence and evidence cannot disagree.
+    """
 
     id: str
+    engagement_key: str
+    vuln_class: str
     title: str
     severity: Severity
-    confidence: Confidence = Confidence.TENTATIVE
-    cvss: float | None = None
-    cvss_vector: str | None = None
-    phase: Phase
     target: str
-    description: str
-    reproduction_steps: list[str] = Field(default_factory=list)
-    evidence: dict[str, Any] = Field(default_factory=dict)
-    evidence_chain: EvidenceChain = Field(default_factory=EvidenceChain)
+    parameter: str = ""
+    tool: str = ""
+    description: str = ""
     impact: str = ""
-    remediation: str = ""
-    references: list[str] = Field(default_factory=list)
-    tools_used: list[str] = Field(default_factory=list)
-    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    reproduction_steps: list[str] = Field(default_factory=list)
+    exchange_ids: list[str] = Field(default_factory=list)
+    evidence_chain: EvidenceChain = Field(default_factory=EvidenceChain)
+    cvss_vector: str = ""
+    cvss: float | None = None
+    triage_outcome: TriageOutcome = TriageOutcome.PENDING
+    payout: float | None = None
+    platform_report_id: str = ""
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+    @property
+    def confidence(self) -> Confidence:
+        return self.evidence_chain.confidence
 
 
 class ScopeTarget(BaseModel):
     """A target within the authorized scope."""
 
-    target: str  # domain, IP, CIDR
-    target_type: str = "domain"  # domain, ip, cidr, url
+    target: str  # domain, wildcard, IP, CIDR or URL
     exclusions: list[str] = Field(default_factory=list)
-    notes: str = ""
 
 
 class EngagementScope(BaseModel):
     """Full engagement scope definition."""
 
     engagement_id: str = ""
-    context: Context = Context.PENTEST
-    platform: str = ""  # hackerone, bugcrowd, intigriti, etc.
+    platform: str = ""  # hackerone, bugcrowd, intigriti...
+    handle: str = ""  # program handle on the platform
     targets: list[ScopeTarget] = Field(default_factory=list)
     exclusions: list[str] = Field(default_factory=list)
-    rate_limit: int | None = None  # override default
-    rules: list[str] = Field(default_factory=list)
+    # asset identifier -> platform structured-scope id (for report submission)
+    platform_asset_ids: dict[str, str] = Field(default_factory=dict)
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))

@@ -1,163 +1,115 @@
-"""Shared test fixtures — DockerRunner mock, scope setup, database."""
+"""Shared fixtures.
+
+Tests exercise real code paths: a real SQLite file per test, the real probe
+over an ``httpx.MockTransport`` (a fake *server*, not a fake client), and a
+runner stand-in that records the argv it would execute.
+"""
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from collections.abc import Callable
 from typing import Any
-from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
 
-from kambo.models import EngagementScope, Phase, ScopeTarget, ToolResult
-from kambo.scope import ScopeManager, get_scope_manager, _scope_manager
+import kambo.database as database_module
+import kambo.docker_runner as runner_module
+import kambo.scope as scope_module
+from kambo.database import Database
+from kambo.docker_runner import RunResult, classify
+from kambo.models import EngagementScope, ScopeTarget
+from kambo.probe import HttpProbe, set_probe
+from kambo.sessions import get_sessions
 
+TEST_SCOPE = EngagementScope(
+    engagement_id="TEST-001",
+    targets=[
+        ScopeTarget(target="*.example.com"),
+        ScopeTarget(target="*.target.com"),
+        ScopeTarget(target="192.168.1.0/24"),
+    ],
+    exclusions=["blocked.example.com"],
+)
 
-# ---------------------------------------------------------------------------
-# Scope fixture — sets up a permissive scope for all tool tests
-# ---------------------------------------------------------------------------
 
 @pytest.fixture(autouse=True)
-def _setup_scope() -> None:
-    """Configure a broad scope so tools don't raise ScopeViolationError."""
-    # Access the module-level singleton directly
-    import kambo.scope as scope_module
-    scope_module._scope_manager.set_scope(EngagementScope(
-        engagement_id="TEST-001",
-        targets=[
-            ScopeTarget(target="*.example.com"),
-            ScopeTarget(target="*.target.com"),
-            ScopeTarget(target="192.168.1.0/24"),
-            ScopeTarget(target="10.0.0.0/8"),
-        ],
-    ))
+def _scope_and_sessions(monkeypatch: pytest.MonkeyPatch) -> Any:
+    scope_module._scope_manager.set_scope(TEST_SCOPE)
+    get_sessions().clear()
+    # Probes must never wait on the pacer in tests.
+    monkeypatch.setenv("KAMBO_RATE_LIMIT_RPS", "0")
+    monkeypatch.setenv("KAMBO_OOB_WAIT_SECONDS", "1")
     yield
     scope_module._scope_manager.clear_scope()
-
-
-# ---------------------------------------------------------------------------
-# MockRunner — replaces DockerRunner for unit tests
-# ---------------------------------------------------------------------------
-
-class MockRunner:
-    """Fake DockerRunner that returns pre-configured responses.
-
-    Usage in tests:
-        runner = MockRunner({"tool_name": "output text"})
-        # or with ToolResult objects for more control
-        runner = MockRunner({"tool_name": ToolResult(...)})
-    """
-
-    def __init__(self, responses: dict[str, str | ToolResult] | None = None) -> None:
-        self._responses = responses or {}
-        self._calls: list[dict[str, Any]] = []
-
-    async def run(
-        self,
-        command: str,
-        tool_name: str,
-        target: str,
-        phase: Phase,
-        timeout: int | None = None,
-    ) -> ToolResult:
-        self._calls.append({
-            "command": command,
-            "tool_name": tool_name,
-            "target": target,
-            "phase": phase.value,
-        })
-
-        response = self._responses.get(tool_name, "")
-
-        if isinstance(response, ToolResult):
-            return response
-
-        return ToolResult(
-            tool_name=tool_name,
-            command=command,
-            target=target,
-            phase=phase,
-            raw_output=str(response),
-            exit_code=0,
-            duration_seconds=0.5,
-        )
-
-    @property
-    def call_count(self) -> int:
-        return len(self._calls)
-
-    def calls_for(self, tool_name: str) -> list[dict]:
-        return [c for c in self._calls if c["tool_name"] == tool_name]
-
-    async def ensure_container(self) -> None:
-        pass
-
-    async def is_healthy(self) -> bool:
-        return True
+    get_sessions().clear()
+    set_probe(None)
 
 
 @pytest.fixture
-def mock_runner() -> MockRunner:
-    """Provides a MockRunner instance. Configure responses before use."""
-    return MockRunner()
+async def db(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
+    store = Database(tmp_path / "kambo.db")
+    await store.connect()
+    monkeypatch.setattr(database_module, "_db", store)
+    monkeypatch.setenv("KAMBO_OUTPUT_DIR", str(tmp_path / "output"))
+    yield store
+    await store.close()
+    monkeypatch.setattr(database_module, "_db", None)
 
 
-def patch_runner(responses: dict[str, str | ToolResult]):
-    """Context manager to replace the DockerRunner singleton with a MockRunner.
+Handler = Callable[[httpx.Request], httpx.Response]
 
-    Usage:
-        with patch_runner({"vuln_sqli": "injectable..."}):
-            result = await vuln_sqli("http://example.com/page?id=1")
-    """
-    runner = MockRunner(responses)
-
-    class _PatchContext:
-        def __enter__(self):
-            import kambo.docker_runner as dr
-            self._original = dr._runner
-            dr._runner = runner
-            return runner
-
-        def __exit__(self, *args):
-            import kambo.docker_runner as dr
-            dr._runner = self._original
-
-    return _PatchContext()
-
-
-# ---------------------------------------------------------------------------
-# Database singleton guard — keeps the runner from hanging after the last test
-# ---------------------------------------------------------------------------
-
-@pytest.fixture(scope="session", autouse=True)
-def _close_database_singleton():
-    """Close the shared database connection once the session ends.
-
-    aiosqlite drives each connection from a non-daemon thread, so any test that
-    reaches the real `get_database()` singleton and leaves it open keeps the
-    interpreter alive after pytest has already printed its results. On CI that
-    reads as a job timeout half an hour later with every test green — not as a
-    failure anyone can trace back. Closing it here makes that impossible.
-    """
-    yield
-
-    import asyncio
-
-    import kambo.database as database
-
-    if database._db is not None:
-        asyncio.run(database._db.close())
-        database._db = None
-
-
-# ---------------------------------------------------------------------------
-# Database fixture — in-memory SQLite for testing
-# ---------------------------------------------------------------------------
 
 @pytest.fixture
-async def test_db(tmp_path):
-    """Provides a temporary database for testing."""
-    from kambo.database import Database
-    db = Database(tmp_path / "test.db")
-    await db.connect()
-    yield db
-    await db.close()
+def web(db: Database) -> Callable[[Handler], list[httpx.Request]]:
+    """Install a fake target. Returns the list of requests it received."""
+
+    def install(handler: Handler) -> list[httpx.Request]:
+        seen: list[httpx.Request] = []
+
+        def wrapped(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            return handler(request)
+
+        set_probe(HttpProbe(transport=httpx.MockTransport(wrapped)))
+        return seen
+
+    return install
+
+
+class FakeRunner:
+    """Records argv; answers from a table keyed by the binary name."""
+
+    def __init__(self, outputs: dict[str, str | tuple[int, str, str]] | None = None) -> None:
+        self.outputs = outputs or {}
+        self.calls: list[list[str]] = []
+        self.files: dict[str, str] = {}
+        self.scope_checked: list[list[str]] = []
+
+    async def run(self, argv: list[str], *, tool: str, scope_targets: list[str], timeout: int | None = None) -> RunResult:
+        for target in scope_targets:
+            scope_module.validate_scope(target)
+        self.calls.append(argv)
+        self.scope_checked.append(scope_targets)
+        if argv[0] == "cat" and argv[1] in self.files:
+            return RunResult(tool=tool, argv=argv, status="ok", exit_code=0, stdout=self.files[argv[1]])
+        out = self.outputs.get(argv[0], "")
+        code, stdout, stderr = (out if isinstance(out, tuple) else (0, out, ""))
+        return RunResult(tool=tool, argv=argv, status=classify(code, stderr), exit_code=code,
+                         stdout=stdout, stderr=stderr)
+
+    async def write_file(self, path: str, content: str) -> None:
+        self.files[path] = content
+
+    async def read_file(self, path: str, *, tool: str) -> RunResult:
+        return await self.run(["cat", path], tool=tool, scope_targets=[])
+
+    async def start_background(self, argv: list[str], *, tool: str) -> None:
+        self.calls.append(argv)
+
+
+@pytest.fixture
+def runner(monkeypatch: pytest.MonkeyPatch) -> FakeRunner:
+    fake = FakeRunner()
+    monkeypatch.setattr(runner_module, "_runner", fake)
+    return fake

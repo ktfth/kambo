@@ -1,15 +1,17 @@
 services:
   kali:
     build: ./kali
+    image: kambo-kali
     container_name: kambo-kali
     volumes:
       - ./output:/output
-      - ./kali/scripts:/scripts
-      - ./wordlists:/wordlists
+      # Your own lists, beside the image's SecLists (never over them).
+      - ./wordlists:/wordlists/custom:ro
+    extra_hosts:
+      # Lets tools in the container reach a proxy on the host (Caido/Burp).
+      - "host.docker.internal:host-gateway"
     cap_add:
       - NET_RAW
       - NET_ADMIN
     restart: unless-stopped
-    stdin_open: true
-    tty: true
-    command: ["sleep infinity"]
+    command: ["sleep", "infinity"]

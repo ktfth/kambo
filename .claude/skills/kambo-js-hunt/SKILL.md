@@ -27,21 +27,21 @@ that reveal architecture. The server hides nothing that the client already knows
 - When standard scanning returns little (the interesting stuff is in the JS)
 - When looking for quick wins before deep vulnerability analysis
 - When a target uses a CDN/WAF that blocks active scanning (JS analysis is passive)
-- After `recon_tech_stack` identifies a JavaScript framework
+- After `recon_subdomains` (live-probe tech) identifies a JavaScript framework
 
 ## Phase 1: JS File Discovery
 
 Gather all JavaScript files from the target. Run in parallel:
 
 ```
-scan_directories    → use wordlist focused on JS paths:
+scan_content    → use wordlist focused on JS paths:
                       /static/js/, /assets/js/, /build/, /dist/,
                       /bundle.js, /app.js, /main.js, /vendor.js,
                       /chunk-*.js, /runtime.js, /_next/static/
 
-scan_api_endpoints  → discover API docs that reference JS SDK files
+scan_api_spec  → discover API docs that reference JS SDK files
 
-recon_tech_stack    → identify framework (React=webpack bundles,
+recon_subdomains (live-probe `tech`)    → identify framework (React=webpack bundles,
                       Next.js=_next/static, Vue=dist/js, Angular=main.js)
 ```
 
@@ -57,7 +57,7 @@ FOR EACH js_file discovered:
 
   IF source_map_found:
     → This is a CRITICAL finding by itself (information disclosure)
-    → Log with report_finding(severity="high", title="Source Map Exposed")
+    → Capture it with http_request, then finding_manual(vuln_class="info_disclosure", exchange_ids=[…])
     → The source map contains the ENTIRE original codebase
     → Extract and analyze the original source for all subsequent phases
 ```
@@ -129,13 +129,12 @@ FOR EACH potential_secret:
   2. Is it a public key? (Stripe pk_*, Firebase apiKey) → LOW severity
   3. Is it a private/secret key? → HIGH/CRITICAL
   4. Can you verify it? Try:
-     - cloud_secret_scan with the target URL
+     - secret_scan with the target URL
      - Manual curl with the key against the expected API
   5. Is it expired/revoked? Old bundles may have rotated keys
 
   IF verified_active:
-    → report_finding with evidence of active key
-    → bounty_estimate_value (exposed credentials = HIGH payout)
+    → finding_manual with the http_request exchange that proves the key works (read-only call)
 ```
 
 ## Phase 3: Endpoint Extraction
@@ -214,9 +213,8 @@ Search for:
 
   This feeds directly into:
   - vuln_jwt (if JWT is used)
-  - api_test_bola (if role-based access)
-  - api_test_bfla (if function-level auth)
-  - exploit_auth_bypass (if auth logic is client-side)
+  - vuln_authz (object- and function-level, two sessions)
+  - vuln_jwt / http_request (if auth logic is client-side)
 ```
 
 ### 4.2 — Error Handling Leaks
@@ -287,12 +285,10 @@ ARCHITECTURE INTEL:
 
 ```
 FOR EACH hidden_endpoint:
-  → pipeline_ingest as discovered asset
-  → queue for vuln_idor, api_test_bola, api_test_bfla
+  → queue for vuln_authz
 
 FOR EACH active_secret:
-  → report_finding immediately
-  → bounty_estimate_value
+  → capture with http_request, then finding_manual
 
 FOR EACH internal_url:
   → queue for vuln_ssrf testing
@@ -315,7 +311,7 @@ FOR EACH internal_url:
 - **Reporting public keys as critical**: Stripe `pk_*` and Firebase `apiKey` are designed to be public. Check if it's actually a secret.
 - **Not verifying secrets**: a hex string in a JS file might be a CSS color, a hash, or junk. Verify before reporting.
 - **Skipping source maps**: if `.map` files exist, they override everything — analyze the original source, not the minified bundle.
-- **One-and-done**: JS files change with every deployment. Re-run JS hunt periodically or after `recon_diff` detects changes.
+- **One-and-done**: JS files change with every deployment. Re-run JS hunt periodically or when `recon_subdomains` / `recon_urls` report new assets.
 
 ## Persist Learnings
 
@@ -327,3 +323,4 @@ After completing this workflow, persist insights for future sessions:
 4. Feed findings into the calibration pipeline via `/kambo-calibrate`
 
 Learnings are stored at `~/.kambo/learnings.jsonl` and loaded automatically in future sessions.
+

@@ -1,468 +1,208 @@
-"""Phase 6: Reporting tools — with confidence levels and metrics."""
+"""Findings maintenance and the report a triager reads.
+
+The report is built from what was recorded: each finding's exchanges are
+rendered as raw HTTP plus a ``curl`` that resends them, credentials masked.
+Nothing in it comes from a caller's description of the evidence.
+"""
 
 from __future__ import annotations
 
-import json
+import re
+import shlex
 from datetime import datetime, timezone
+from typing import Any
 
+from kambo.config import get_config
 from kambo.database import get_database
-from kambo.hunt_context import filter_scope
-from kambo.metrics import get_metrics
-from kambo.models import Confidence, EvidenceChain, Finding, Phase, Severity
+from kambo.findings import annotate, record_manual, set_triage
+from kambo.models import Confidence, Finding, Severity, confidence_meets
 from kambo.scope import active_engagement_key, get_scope_manager
+from kambo.tools.common import tool_errors
+
+_SECRET_HEADERS = {"authorization", "cookie", "set-cookie", "x-api-key", "api-key", "x-auth-token",
+                   "x-csrf-token", "proxy-authorization", "x-access-token"}
+_MAX_RESPONSE_IN_REPORT = 3000
 
 
-async def report_finding(
-    title: str,
-    severity: str,
-    target: str,
-    description: str,
-    confidence: str = "tentative",
-    reproduction_steps: list[str] | None = None,
-    impact: str = "",
-    remediation: str = "",
-    cvss: float | None = None,
-    cvss_vector: str = "",
-    references: list[str] | None = None,
-    tools_used: list[str] | None = None,
-    evidence: dict | None = None,
-    evidence_signals: list[dict] | None = None,
-) -> dict:
-    """Create and store a security finding with confidence level.
+def redact_raw(raw: str) -> str:
+    """Mask credential header values in a raw HTTP message."""
+    head, sep, body = raw.partition("\r\n\r\n")
+    lines = head.split("\r\n")
+    out = [lines[0]] if lines else []
+    for line in lines[1:]:
+        name, colon, _ = line.partition(":")
+        if colon and name.strip().lower() in _SECRET_HEADERS:
+            out.append(f"{name}: <REDACTED>")
+        else:
+            out.append(line)
+    return "\r\n".join(out) + sep + body
 
-    Args:
-        title: Finding title (e.g., "SQL Injection in /api/users")
-        severity: critical, high, medium, low, info
-        target: Affected target/endpoint
-        description: Technical description of the vulnerability
-        confidence: confirmed, firm, tentative — evidence-based confidence
-        reproduction_steps: Steps to reproduce
-        impact: Business/technical impact statement
-        remediation: Fix recommendation
-        cvss: CVSS 3.1 score
-        cvss_vector: CVSS vector string
-        references: CWE, OWASP references
-        tools_used: Tools used to discover
-        evidence: Request/response evidence (legacy dict format)
-        evidence_signals: Structured evidence signals [{signal, source, raw_data, weight}]
-    """
+
+def curl_from_raw(raw_request: str, url: str, redact: bool) -> str:
+    head, _, body = raw_request.partition("\r\n\r\n")
+    lines = head.split("\r\n")
+    method = lines[0].split(" ", 1)[0] if lines and lines[0] else "GET"
+    parts = ["curl", "-sk", "-X", method or "GET", shlex.quote(url)]
+    for line in lines[1:]:
+        name, colon, value = line.partition(":")
+        if not colon or name.lower() in ("host", "content-length", "accept-encoding", "connection"):
+            continue
+        if redact and name.strip().lower() in _SECRET_HEADERS:
+            value = " <REDACTED>"
+        parts += ["-H", shlex.quote(f"{name}:{value}")]
+    if body:
+        parts += ["--data-raw", shlex.quote(body)]
+    return " ".join(parts)
+
+
+def _fence(text: str) -> str:
+    longest = max((len(m) for m in re.findall(r"`+", text)), default=0)
+    ticks = "`" * max(3, longest + 1)
+    return f"{ticks}http\n{text}\n{ticks}"
+
+
+async def render_finding(finding: Finding, redact: bool = True) -> str:
     db = await get_database()
+    chain = finding.evidence_chain
+    lines = [
+        f"## {finding.title}",
+        "",
+        f"- **Severity:** {finding.severity.value}"
+        + (f" (CVSS {finding.cvss} `{finding.cvss_vector}`)" if finding.cvss is not None else ""),
+        f"- **Asset:** {finding.target}" + (f" — parameter `{finding.parameter}`" if finding.parameter else ""),
+        f"- **Weakness class:** {finding.vuln_class}",
+        "",
+        "### Summary",
+        finding.description or "_(no description yet — finding_annotate)_",
+        "",
+        "### Impact",
+        finding.impact or "_(state the concrete impact — finding_annotate)_",
+        "",
+        "### Steps to reproduce",
+    ]
+    lines += [f"{i}. {step}" for i, step in enumerate(finding.reproduction_steps, 1)] or ["_(none yet)_"]
+    lines += ["", "### What was observed"]
+    lines += [f"- {item.signal}" for item in chain.items]
+    if chain.false_positive_checks:
+        lines += ["", "Ruled out:"] + [f"- {c}" for c in chain.false_positive_checks]
+    exchanges = await db.get_exchanges(finding.exchange_ids, finding.engagement_key)
+    if exchanges:
+        lines += ["", "### Requests and responses"]
+    for ex in exchanges:
+        req = redact_raw(ex["request_raw"]) if redact else ex["request_raw"]
+        resp = redact_raw(ex["response_raw"]) if redact else ex["response_raw"]
+        if len(resp) > _MAX_RESPONSE_IN_REPORT:
+            resp = resp[:_MAX_RESPONSE_IN_REPORT] + f"\n… ({len(ex['response_raw'])} bytes total)"
+        lines += [
+            "",
+            f"**{ex['ref']}** — session `{ex['session'] or 'n/a'}`, {ex['created_at'][:19]}Z",
+            "",
+            _fence(req),
+            "",
+            _fence(resp),
+        ]
+        if ex["method"]:
+            lines += ["", "```bash", curl_from_raw(ex["request_raw"], ex["url"], redact), "```"]
+    return "\n".join(lines)
 
-    existing = await db.get_findings()
-    finding_id = f"FIND-{len(existing) + 1:03d}"
 
-    # Build evidence chain from signals if provided
-    chain = EvidenceChain()
-    if evidence_signals:
-        for sig in evidence_signals:
-            chain = chain.add(
-                signal=sig.get("signal", ""),
-                source=sig.get("source", ""),
-                raw_data=sig.get("raw_data", ""),
-                weight=sig.get("weight", 1.0),
-            )
+@tool_errors
+async def report_export(
+    finding_ids: list[str] | None = None,
+    min_confidence: str = "firm",
+    redact: bool = True,
+) -> dict[str, Any]:
+    engagement = active_engagement_key()
+    if not engagement:
+        raise ValueError("no scope set — reports are per engagement")
+    db = await get_database()
+    minimum = Confidence(min_confidence)
+    findings = await db.list_findings(engagement)
+    if finding_ids:
+        wanted = set(finding_ids)
+        findings = [f for f in findings if f.id in wanted]
+    else:
+        findings = [f for f in findings if confidence_meets(f.confidence, minimum)]
+    order = list(Severity)
+    findings.sort(key=lambda f: order.index(f.severity))
+    scope = get_scope_manager().scope
+    header = [
+        f"# Findings — {scope.engagement_id or scope.handle or 'engagement'}" if scope else "# Findings",
+        "",
+        f"_Generated {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M')} UTC — {len(findings)} finding(s)._",
+    ]
+    sections = [await render_finding(f, redact) for f in findings]
+    markdown = "\n\n".join(["\n".join(header), *sections])
+    out_dir = get_config().output_dir / "reports"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    base = (scope.engagement_id or scope.handle or "report") if scope else "report"
+    safe_name = re.sub(r"[^\w.-]", "_", base)
+    path = out_dir / f"{safe_name}.md"
+    path.write_text(markdown, encoding="utf-8")
+    return {
+        "status": "done",
+        "path": str(path),
+        "findings": [{"id": f.id, "title": f.title, "severity": f.severity.value,
+                      "confidence": f.confidence.value} for f in findings],
+        "markdown": markdown if len(markdown) < 20000 else markdown[:20000] + "\n… (truncated; see path)",
+    }
 
-    conf = Confidence(confidence.lower())
 
-    finding = Finding(
-        id=finding_id,
-        title=title,
-        severity=Severity(severity.lower()),
-        confidence=conf,
-        cvss=cvss,
-        cvss_vector=cvss_vector,
-        phase=Phase.VULN_ANALYSIS,
-        target=target,
-        description=description,
-        reproduction_steps=reproduction_steps or [],
-        impact=impact,
-        remediation=remediation,
-        references=references or [],
-        tools_used=tools_used or [],
-        evidence=evidence or {},
-        evidence_chain=chain,
+@tool_errors
+async def finding_manual(
+    vuln_class: str,
+    title: str,
+    target: str,
+    exchange_ids: list[str],
+    description: str,
+    severity: str = "medium",
+    impact: str = "",
+    reproduction_steps: list[str] | None = None,
+    parameter: str = "",
+) -> dict[str, Any]:
+    return await record_manual(
+        vuln_class=vuln_class, title=title, severity=Severity(severity.lower()), target=target,
+        exchange_ids=exchange_ids, description=description, impact=impact,
+        reproduction_steps=reproduction_steps, parameter=parameter,
     )
 
-    await db.save_finding(finding)
 
-    return {
-        "id": finding_id,
-        "status": "saved",
-        "confidence": conf.value,
-        "evidence_summary": chain.summary(),
-        "finding": finding.model_dump(mode="json"),
-    }
-
-
-async def report_cvss(
-    attack_vector: str = "N",
-    attack_complexity: str = "L",
-    privileges_required: str = "N",
-    user_interaction: str = "N",
-    scope: str = "U",
-    confidentiality: str = "H",
-    integrity: str = "H",
-    availability: str = "H",
-) -> dict:
-    """Calculate CVSS 3.1 score from metrics.
-
-    Args:
-        attack_vector: N(etwork), A(djacent), L(ocal), P(hysical)
-        attack_complexity: L(ow), H(igh)
-        privileges_required: N(one), L(ow), H(igh)
-        user_interaction: N(one), R(equired)
-        scope: U(nchanged), C(hanged)
-        confidentiality: N(one), L(ow), H(igh)
-        integrity: N(one), L(ow), H(igh)
-        availability: N(one), L(ow), H(igh)
-    """
-    av_scores = {"N": 0.85, "A": 0.62, "L": 0.55, "P": 0.20}
-    ac_scores = {"L": 0.77, "H": 0.44}
-    pr_scores_unchanged = {"N": 0.85, "L": 0.62, "H": 0.27}
-    pr_scores_changed = {"N": 0.85, "L": 0.68, "H": 0.50}
-    ui_scores = {"N": 0.85, "R": 0.62}
-    cia_scores = {"N": 0, "L": 0.22, "H": 0.56}
-
-    pr_scores = pr_scores_changed if scope == "C" else pr_scores_unchanged
-
-    exploitability = 8.22 * av_scores[attack_vector] * ac_scores[attack_complexity] * pr_scores[privileges_required] * ui_scores[user_interaction]
-
-    isc_base = 1 - ((1 - cia_scores[confidentiality]) * (1 - cia_scores[integrity]) * (1 - cia_scores[availability]))
-
-    if scope == "U":
-        impact_score = 6.42 * isc_base
-    else:
-        impact_score = 7.52 * (isc_base - 0.029) - 3.25 * (isc_base - 0.02) ** 15
-
-    if impact_score <= 0:
-        base_score = 0.0
-    elif scope == "U":
-        base_score = min(exploitability + impact_score, 10.0)
-        base_score = round(base_score * 10) / 10
-    else:
-        base_score = min(1.08 * (exploitability + impact_score), 10.0)
-        base_score = round(base_score * 10) / 10
-
-    vector_string = f"CVSS:3.1/AV:{attack_vector}/AC:{attack_complexity}/PR:{privileges_required}/UI:{user_interaction}/S:{scope}/C:{confidentiality}/I:{integrity}/A:{availability}"
-
-    if base_score == 0:
-        rating = "none"
-    elif base_score < 4.0:
-        rating = "low"
-    elif base_score < 7.0:
-        rating = "medium"
-    elif base_score < 9.0:
-        rating = "high"
-    else:
-        rating = "critical"
-
-    return {
-        "score": base_score,
-        "vector": vector_string,
-        "severity": rating,
-        "exploitability_score": round(exploitability, 1),
-        "impact_score": round(impact_score, 1),
-    }
-
-
-async def report_export(
-    format: str = "markdown",
-    template: str = "pentest",
-    min_confidence: str = "tentative",
-) -> dict:
-    """Export findings as a report with confidence filtering.
-
-    Args:
-        format: Output format — markdown, json
-        template: Report template — pentest, bug_bounty, api_assessment
-        min_confidence: Minimum confidence to include — confirmed, firm, tentative
-    """
-    # The findings store is one file shared by every engagement this machine has
-    # run, so an unfiltered export puts another customer's unfixed vulnerability
-    # — title, host, PoC, reproduction steps — inside the report written for the
-    # current program. Export is therefore scoped to the active engagement, and
-    # refuses outright when there is no engagement to scope it to.
-    scope = get_scope_manager().scope
-    if scope is None:
-        return {
-            "error": (
-                "No engagement scope configured. Exporting without a scope would mix "
-                "findings from every engagement in the store into one report. Call "
-                "set_scope first."
-            ),
-            "format": format,
-            "findings": [],
-            "total": 0,
-        }
-
-    db = await get_database()
-    findings = await db.get_findings(engagement_key=active_engagement_key())
-    metrics = get_metrics()
-
-    # Filter by confidence
-    confidence_order = {"confirmed": 3, "firm": 2, "tentative": 1}
-    min_level = confidence_order.get(min_confidence, 0)
-    filtered = [
-        f for f in findings
-        if confidence_order.get(f.get("confidence", "tentative"), 1) >= min_level
-    ]
-
-    # Defence in depth: even inside the right engagement, a finding whose target
-    # is not in the authorised scope does not belong in this report.
-    off_scope = 0
-    in_scope_findings = []
-    for f in filtered:
-        if filter_scope([str(f.get("target", ""))]).kept:
-            in_scope_findings.append(f)
-        else:
-            off_scope += 1
-    filtered = in_scope_findings
-
-    if format == "json":
-        return {
-            "format": "json",
-            "findings": filtered,
-            "total": len(filtered),
-            "filtered_from": len(findings),
-            "min_confidence": min_confidence,
-            "engagement": scope.engagement_id or "(unnamed engagement)",
-            "withheld_out_of_scope": off_scope,
-            "metrics": metrics.aggregate_summary(),
-        }
-
-    # Markdown report
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-
-    # Confidence emoji mapping for visual scanning
-    conf_badge = {"confirmed": "[CONFIRMED]", "firm": "[FIRM]", "tentative": "[TENTATIVE]"}
-
-    lines = [
-        "# Security Assessment Report",
-        f"\n**Generated**: {now}",
-        f"\n**Total Findings**: {len(filtered)} (filtered from {len(findings)}, min confidence: {min_confidence})",
-        "\n## Quality Metrics\n",
-    ]
-
-    # Metrics summary
-    agg = metrics.aggregate_summary()
-    quality = agg.get("quality_metrics", {})
-    conf_dist = agg.get("confidence_distribution", {})
-    lines.append(f"- **Precision**: {quality.get('precision', 'no feedback')}")
-    lines.append(f"- **FP Rate**: {quality.get('fp_rate', 'no feedback')}")
-    lines.append(f"- **Confirmed**: {conf_dist.get('confirmed', 0)} | **Firm**: {conf_dist.get('firm', 0)} | **Tentative**: {conf_dist.get('tentative', 0)}")
-    lines.append(f"- **Recommendation**: {agg.get('recommendation', '')}")
-
-    # Severity counts
-    lines.append("\n## Summary\n")
-    severity_counts = {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}
-    for f in filtered:
-        sev = f.get("severity", "info")
-        severity_counts[sev] = severity_counts.get(sev, 0) + 1
-
-    lines.append("| Severity | Count |")
-    lines.append("|----------|-------|")
-    for sev, count in severity_counts.items():
-        if count > 0:
-            lines.append(f"| {sev.capitalize()} | {count} |")
-
-    # Findings grouped by confidence
-    for conf_level in ("confirmed", "firm", "tentative"):
-        conf_findings = [f for f in filtered if f.get("confidence", "tentative") == conf_level]
-        if not conf_findings:
-            continue
-
-        lines.append(f"\n## {conf_badge.get(conf_level, '')} Findings — {conf_level.capitalize()}\n")
-
-        for f in conf_findings:
-            lines.append(f"### {f['id']}: {f['title']}")
-            lines.append(f"\n**Severity**: {f['severity'].capitalize()} | **Confidence**: {f.get('confidence', 'tentative').capitalize()}")
-            if f.get("cvss"):
-                lines.append(f"**CVSS**: {f['cvss']}")
-            lines.append(f"**Target**: {f['target']}")
-            lines.append(f"\n{f['description']}")
-
-            # Evidence chain summary
-            evidence_chain = f.get("evidence_chain")
-            if evidence_chain and isinstance(evidence_chain, dict):
-                signals = evidence_chain.get("items", [])
-                if signals:
-                    lines.append("\n**Evidence Chain**:")
-                    for sig in signals:
-                        lines.append(f"- [{sig.get('source', '')}] {sig.get('signal', '')} (weight: {sig.get('weight', 0)})")
-
-                fp_checks = evidence_chain.get("false_positive_checks", [])
-                if fp_checks:
-                    lines.append("\n**FP Checks Performed**:")
-                    for check in fp_checks:
-                        lines.append(f"- {check}")
-
-            steps = json.loads(f.get("reproduction_steps", "[]")) if isinstance(f.get("reproduction_steps"), str) else f.get("reproduction_steps", [])
-            if steps:
-                lines.append("\n**Steps to Reproduce**:")
-                for i, step in enumerate(steps, 1):
-                    lines.append(f"{i}. {step}")
-
-            if f.get("impact"):
-                lines.append(f"\n**Impact**: {f['impact']}")
-            if f.get("remediation"):
-                lines.append(f"\n**Remediation**: {f['remediation']}")
-            lines.append("\n---\n")
-
-    report_content = "\n".join(lines)
-
-    return {
-        "format": "markdown",
-        "template": template,
-        "content": report_content,
-        "total_findings": len(filtered),
-        "filtered_from": len(findings),
-        "min_confidence": min_confidence,
-        "engagement": scope.engagement_id or "(unnamed engagement)",
-        "withheld_out_of_scope": off_scope,
-    }
-
-
-async def report_bounty_template(
-    title: str,
-    severity: str,
-    target: str,
-    description: str,
-    steps: list[str],
-    poc: str,
-    impact: str,
-    fix: str = "",
-    confidence: str = "tentative",
-    evidence_signals: list[str] | None = None,
-) -> dict:
-    """Generate a bug bounty report template with confidence metadata.
-
-    Args:
-        title: Vulnerability title
-        severity: Severity level
-        target: Affected endpoint
-        description: Brief description
-        steps: Steps to reproduce
-        poc: Proof of concept (curl command, screenshot path)
-        impact: Impact statement
-        fix: Suggested fix
-        confidence: confirmed, firm, tentative
-        evidence_signals: List of evidence signal descriptions
-    """
-    steps_md = "\n".join(f"{i}. {s}" for i, s in enumerate(steps, 1))
-    signals_md = ""
-    if evidence_signals:
-        signals_md = "\n### Evidence Chain\n" + "\n".join(f"- {s}" for s in evidence_signals)
-
-    conf_note = ""
-    if confidence == "tentative":
-        conf_note = "\n> **Note**: This finding has TENTATIVE confidence. Manual verification recommended before submission.\n"
-    elif confidence == "firm":
-        conf_note = "\n> **Note**: This finding has FIRM confidence based on multiple technical indicators.\n"
-
-    report = f"""## {title}
-
-**Severity**: {severity.capitalize()}
-**Target**: {target}
-**Confidence**: {confidence.capitalize()}
-{conf_note}
-### Description
-{description}
-
-### Steps to Reproduce
-{steps_md}
-
-### Proof of Concept
-```
-{poc}
-```
-{signals_md}
-### Impact
-{impact}
-
-### Suggested Fix
-{fix or "N/A"}
-"""
-
-    return {
-        "report": report,
-        "format": "bug_bounty",
-        "confidence": confidence,
-    }
-
-
-async def report_metrics() -> dict:
-    """Return current session metrics — precision, FP rates, confidence distribution.
-
-    Use this to evaluate the quality of findings before submitting reports.
-    """
-    metrics = get_metrics()
-    return metrics.aggregate_summary()
-
-
-def _coerce_tools_used(raw: object) -> list[str]:
-    """Normalize a finding's ``tools_used`` into a list of tool names.
-
-    ``get_findings`` returns raw DB rows, so ``tools_used`` arrives as the JSON
-    string it was stored as (e.g. ``"[]"`` or ``'["vuln_xss"]'``) rather than a
-    list. Iterating that string directly walks it character by character and
-    records feedback against ``"["`` / ``"]"`` — corrupting per-tool metrics.
-    Coerce JSON or bare strings into a proper list; anything unusable → ``[]``
-    so the empty-list fallback can attribute the feedback instead.
-    """
-    if isinstance(raw, list):
-        return [str(t) for t in raw]
-    if isinstance(raw, str):
-        try:
-            parsed = json.loads(raw)
-        except (ValueError, TypeError):
-            parsed = raw
-        if isinstance(parsed, list):
-            return [str(t) for t in parsed]
-        if isinstance(parsed, str) and parsed.strip():
-            return [parsed]
-    return []
-
-
-async def report_confirm_finding(
+@tool_errors
+async def finding_annotate(
     finding_id: str,
-    is_true_positive: bool,
-) -> dict:
-    """Record user feedback on a finding to improve metrics.
+    title: str = "",
+    description: str = "",
+    impact: str = "",
+    reproduction_steps: list[str] | None = None,
+    severity: str = "",
+    cvss_vector: str = "",
+) -> dict[str, Any]:
+    return await annotate(finding_id, title=title, description=description, impact=impact,
+                          reproduction_steps=reproduction_steps, severity=severity, cvss_vector=cvss_vector)
 
-    Args:
-        finding_id: Finding ID (e.g., FIND-001)
-        is_true_positive: True if the finding is a real vulnerability
-    """
+
+_H1_STATE = {
+    "resolved": "resolved", "triaged": "triaged", "duplicate": "duplicate", "informative": "informative",
+    "not-applicable": "not_applicable", "spam": "spam", "new": "pending", "pending-program-review": "pending",
+    "needs-more-info": "pending", "retesting": "triaged",
+}
+
+
+@tool_errors
+async def finding_triage(finding_id: str, outcome: str = "", payout: float | None = None) -> dict[str, Any]:
+    """Record what the program decided. With no ``outcome``, a finding that was
+    submitted through Kambo is synced from the platform."""
+    if outcome:
+        return await set_triage(finding_id, outcome, payout)
     db = await get_database()
-    findings = await db.get_findings()
-    metrics = get_metrics()
+    finding = await db.get_finding(finding_id, active_engagement_key())
+    if finding is None:
+        return {"error": f"no finding {finding_id} in this engagement"}
+    if not finding.platform_report_id:
+        raise ValueError("pass an outcome — this finding was not submitted through Kambo")
+    from kambo.tools.platforms import h1_report_status
 
-    matching = [f for f in findings if f.get("id") == finding_id]
-    if not matching:
-        return {"error": f"Finding {finding_id} not found"}
-
-    finding = matching[0]
-    tools = _coerce_tools_used(finding.get("tools_used", []))
-
-    warning = ""
-    if not tools:
-        # Derive a synthetic tool name so feedback is not silently lost.
-        severity = finding.get("severity", "unknown")
-        fallback_tool = f"unattributed_{severity}"
-        tools = [fallback_tool]
-        warning = (
-            f"Finding {finding_id} has no tools_used — "
-            f"feedback recorded against '{fallback_tool}'"
-        )
-
-    for tool in tools:
-        metrics.record_user_feedback(tool, is_true_positive)
-
-    result: dict = {
-        "finding_id": finding_id,
-        "feedback": "true_positive" if is_true_positive else "false_positive",
-        "updated_metrics": metrics.aggregate_summary(),
-    }
-    if warning:
-        result["warning"] = warning
-    return result
+    status = await h1_report_status(finding.platform_report_id)
+    mapped = _H1_STATE.get(status["state"], "pending")
+    result = await set_triage(finding_id, mapped, status.get("awarded"))
+    return {**result, "platform_state": status["state"]}

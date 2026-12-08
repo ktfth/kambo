@@ -1,7 +1,7 @@
 [project]
 name = "kambo"
 version = "0.1.0"
-description = "MCP Server for automated pentest and bug bounty operations using Kali Linux containers"
+description = "MCP server for bug bounty hunting: checks that record their own evidence, triage-ready reports"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 classifiers = [
@@ -21,7 +21,6 @@ dependencies = [
     "pydantic>=2.0.0",
     "pydantic-settings>=2.0.0",
     "structlog>=24.0.0",
-    "aiofiles>=24.0.0",
     "httpx>=0.27.0",
     "aiosqlite>=0.20.0",
     "pyyaml>=6.0",
@@ -40,6 +39,7 @@ packages = ["src/kambo"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 
 [project.optional-dependencies]
 dev = [

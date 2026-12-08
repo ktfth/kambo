@@ -1,6 +1,5 @@
 """Tests for output parsers."""
 
-import pytest
 
 from kambo.parsers.nmap_parser import parse_nmap
 from kambo.parsers.nuclei_parser import parse_nuclei

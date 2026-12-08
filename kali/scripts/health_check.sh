@@ -1,31 +1,17 @@
-#!/bin/bash
-# Health check script for the Kali container
-echo "=== Kambo Kali Container Health Check ==="
-echo "Date: $(date -u)"
-echo ""
-
-echo "--- Tools Available ---"
-for tool in nmap masscan ffuf nuclei sqlmap hydra crackmapexec subfinder amass whatweb wafw00f; do
-    if command -v "$tool" &>/dev/null; then
-        echo "[OK] $tool"
+#!/bin/sh
+# Fails (exit 1) when any binary the Kambo tools call is missing.
+# Keep this list in sync with REQUIRED_BINARIES in src/kambo/tools/scope_tool.py.
+missing=0
+for bin in subfinder httpx katana gau nmap ffuf arjun nuclei sqlmap dig trufflehog interactsh-client timeout pkill; do
+    if command -v "$bin" >/dev/null 2>&1; then
+        echo "[ok]      $bin"
     else
-        echo "[MISSING] $tool"
+        echo "[MISSING] $bin"
+        missing=1
     fi
 done
-
-echo ""
-echo "--- Network ---"
-echo "Interfaces: $(ip -brief addr show 2>/dev/null | wc -l)"
-echo "DNS: $(cat /etc/resolv.conf 2>/dev/null | grep nameserver | head -1)"
-
-echo ""
-echo "--- Wordlists ---"
-echo "Path: /wordlists"
-ls /wordlists/ 2>/dev/null | head -5 || echo "No wordlists found"
-
-echo ""
-echo "--- Disk ---"
-df -h /output 2>/dev/null | tail -1
-
-echo ""
-echo "=== Health Check Complete ==="
+for list in /usr/share/seclists/Discovery/Web-Content/common.txt \
+            /usr/share/seclists/Passwords/scraped-JWT-secrets.txt; do
+    if [ -f "$list" ]; then echo "[ok]      $list"; else echo "[MISSING] $list"; missing=1; fi
+done
+exit $missing

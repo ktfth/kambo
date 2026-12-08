@@ -1,6 +1,6 @@
 ---
 name: kambo-waf-evade
-description: Generate adaptive WAF bypass payloads based on the detected WAF vendor. When Cloudflare, Akamai, Imperva, AWS WAF, or ModSecurity blocks your payloads, this skill provides vendor-specific evasion techniques — encoding tricks, protocol-level bypasses, chunked transfer abuse, case mutation, and context-aware payload generation. Use when WAF blocks testing, when recon_waf identifies a WAF, when standard payloads get 403/406, or when the user says "bypass WAF", "WAF blocking", "evade", "cloudflare bypass", "get past the WAF".
+description: Generate adaptive WAF bypass payloads based on the detected WAF vendor. When Cloudflare, Akamai, Imperva, AWS WAF, or ModSecurity blocks your payloads, this skill provides vendor-specific evasion techniques — encoding tricks, protocol-level bypasses, chunked transfer abuse, case mutation, and context-aware payload generation. Use when WAF blocks testing, when response headers or recon_subdomains tech show a WAF, when standard payloads get 403/406, or when the user says "bypass WAF", "WAF blocking", "evade", "cloudflare bypass", "get past the WAF".
 triggers:
   - bypass WAF
   - WAF blocking
@@ -28,7 +28,7 @@ Find a representation where the WAF says "safe" but the app interprets as malici
 
 ## When to Use
 
-- After `recon_waf` identifies the WAF vendor
+- After response headers (or `recon_subdomains` tech) identify the WAF vendor
 - When testing payloads return 403/406/429 (WAF signature match)
 - When you know a vulnerability exists but can't prove it past the WAF
 - When standard tools (sqlmap, XSS payloads) fail due to blocking
@@ -41,7 +41,7 @@ Before bypassing, understand what you're bypassing.
 ### 1.1 — Identify the WAF
 
 ```
-Run: recon_waf(target)
+Run: http_request("GET", target) — read Server / cf-ray / x-amz-cf-id; recon_subdomains' live probe also lists the CDN/WAF in `tech`
 
 Expected output identifies:
   - WAF vendor (Cloudflare, Akamai, Imperva, AWS WAF, ModSecurity, etc.)
@@ -405,7 +405,7 @@ FAILED ATTEMPTS:
 
 | Flow | Integration |
 |------|-------------|
-| `recon_waf` → identify WAF → `/kambo-waf-evade` | WAF identification triggers this skill |
+| `http_request` / `recon_subdomains` tech → identify WAF → `/kambo-waf-evade` | WAF identification triggers this skill |
 | `/kambo-waf-evade` → bypass payloads → `vuln_xss`, `vuln_sqli` | Feed custom payloads into vuln tools |
 | `/kambo-think-like-defense` → WAF-dependent profile → `/kambo-waf-evade` | Defense model identifies WAF reliance |
 | `/kambo-hunt` → blocked → `/kambo-waf-evade` → unblocked → continue | Unblock the hunting pipeline |
@@ -430,3 +430,4 @@ After completing this workflow, persist insights for future sessions:
 4. Feed findings into the calibration pipeline via `/kambo-calibrate`
 
 Learnings are stored at `~/.kambo/learnings.jsonl` and loaded automatically in future sessions.
+
